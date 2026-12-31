@@ -634,6 +634,89 @@ public class BasicQueryTest extends AbstractCoreTest {
         });
     }
 
+    private JPQLQuery<Long> documentIds(String alias) {
+        QDocument d = new QDocument(alias);
+        return select(d.id.as("docId")).from(d);
+    }
+
+    @Test
+    @Category({ NoMySQL.class, NoFirebird.class, NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testNestedSetQueryStrings() {
+        JPQLNextQueryFactory queryFactory = new BlazeJPAQueryFactory(em, cbf);
+        SetExpression<Long> ids = queryFactory.union(
+                queryFactory.intersect(documentIds("a"), queryFactory.except(documentIds("b"), documentIds("c")))
+                        .orderBy(Expressions.numberPath(Long.class, "docId").desc()).limit(2),
+                documentIds("d"));
+
+        String expected = "((SELECT a.id AS docId FROM Document a\nINTERSECT\n"
+                + "(SELECT b.id AS docId FROM Document b\nEXCEPT\nSELECT c.id AS docId FROM Document c))\n"
+                + "ORDER BY docId DESC LIMIT 2)\nUNION\nSELECT d.id AS docId FROM Document d";
+        assertEquals(expected, ids.getQueryString());
+        assertEquals("SELECT person.id FROM Person person WHERE person.id IN (" + expected + ")",
+                queryFactory.select(person.id).from(person).where(person.id.in(ids)).getQueryString());
+    }
+
+    @Test
+    @Category({ NoMySQL.class, NoFirebird.class, NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testNestedSetInCTE() {
+        JPQLNextQueryFactory queryFactory = new BlazeJPAQueryFactory(em, cbf);
+        QIdHolderCTE h = new QIdHolderCTE("h");
+        SetExpression<Long> ids = queryFactory.union(
+                documentIds("a"),
+                queryFactory.intersect(documentIds("b"), documentIds("c"))
+                        .orderBy(Expressions.numberPath(Long.class, "docId").asc()).limit(1),
+                documentIds("d"));
+
+        String expected = "SELECT h.id FROM IdHolderCTE(SELECT a.id AS docId FROM Document a\nUNION\n"
+                + "((SELECT b.id AS docId FROM Document b\nINTERSECT\nSELECT c.id AS docId FROM Document c)\n"
+                + "ORDER BY docId ASC LIMIT 1)\nUNION\nSELECT d.id AS docId FROM Document d) h(id)";
+        assertEquals(expected, queryFactory.with(h, h.id).as(ids).select(h.id).from(h).getQueryString());
+    }
+
+    @Test
+    @Category({ NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testSetOperationWithSingleOperand() {
+        JPQLNextQueryFactory queryFactory = new BlazeJPAQueryFactory(em, cbf);
+        QIdHolderCTE h = new QIdHolderCTE("h");
+
+        String expected = "SELECT a.id AS docId FROM Document a";
+        assertEquals(expected, queryFactory.union(documentIds("a")).getQueryString());
+        assertEquals("SELECT person.id FROM Person person WHERE person.id IN (" + expected + ")",
+                queryFactory.select(person.id).from(person).where(person.id.in(queryFactory.union(documentIds("a")))).getQueryString());
+        assertEquals("SELECT h.id FROM IdHolderCTE(" + expected + ") h(id)",
+                queryFactory.with(h, h.id).as(queryFactory.union(documentIds("a"))).select(h.id).from(h).getQueryString());
+    }
+
+    private JPQLQuery<IdHolderCTE> boundDocumentIds(String alias) {
+        QDocument d = new QDocument(alias);
+        return select(new Binds<IdHolderCTE>().bind(idHolderCTE.id, d.id)).from(d);
+    }
+
+    @Test
+    @Category({ NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class, NoHibernate42.class, NoHibernate43.class, NoHibernate50.class, NoHibernate51.class, NoMySQL.class, NoFirebird.class })
+    public void testNestedSetInFromAndJoin() {
+        JPQLNextQueryFactory queryFactory = new BlazeJPAQueryFactory(em, cbf);
+        QIdHolderCTE h = new QIdHolderCTE("h");
+        SetExpression<IdHolderCTE> ids = queryFactory.unionAll(boundDocumentIds("a"),
+                queryFactory.intersect(boundDocumentIds("b"), boundDocumentIds("c")));
+
+        String expected = "IdHolderCTE(SELECT a.id FROM Document a\nUNION ALL\n"
+                + "(SELECT b.id FROM Document b\nINTERSECT\nSELECT c.id FROM Document c)) h(id)";
+        assertEquals("SELECT h.id FROM " + expected, queryFactory.select(h.id).from(ids, h).getQueryString());
+        assertEquals("SELECT h.id FROM Person person LEFT JOIN " + expected + onClause("h.id = person.id"),
+                queryFactory.select(h.id).from(person).leftJoin(ids, h).on(h.id.eq(person.id)).getQueryString());
+    }
+
+    @Test
+    @Category({ NoMySQL.class, NoFirebird.class, NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testUnsupportedLeftNestedSetInCTE() {
+        JPQLNextQueryFactory queryFactory = new BlazeJPAQueryFactory(em, cbf);
+        SetExpression<Long> ids = queryFactory.union(queryFactory.intersect(documentIds("a"), documentIds("b")), documentIds("c"));
+
+        expectedException.expect(UnsupportedOperationException.class);
+        queryFactory.with(idHolderCTE, idHolderCTE.id).as(ids).select(idHolderCTE.id).from(idHolderCTE).getQueryString();
+    }
+
     // NOTE: No advanced sql support for Datanucleus, Eclipselink and OpenJPA yet
     @Test
     @Category({ NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })

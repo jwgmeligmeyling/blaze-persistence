@@ -5,6 +5,8 @@
 
 package com.blazebit.persistence.querydsl;
 
+import com.blazebit.persistence.BaseCriteriaBuilder;
+import com.blazebit.persistence.BaseFinalSetOperationBuilder;
 import com.blazebit.persistence.BaseOngoingFinalSetOperationBuilder;
 import com.blazebit.persistence.BaseOngoingSetOperationBuilder;
 import com.blazebit.persistence.BaseSubqueryBuilder;
@@ -23,11 +25,22 @@ import com.blazebit.persistence.GroupByBuilder;
 import com.blazebit.persistence.HavingBuilder;
 import com.blazebit.persistence.JoinOnBuilder;
 import com.blazebit.persistence.JoinType;
+import com.blazebit.persistence.LeafOngoingFinalSetOperationCTECriteriaBuilder;
 import com.blazebit.persistence.LeafOngoingFinalSetOperationCriteriaBuilder;
+import com.blazebit.persistence.LeafOngoingFinalSetOperationSubqueryBuilder;
+import com.blazebit.persistence.LeafOngoingSetOperationCTECriteriaBuilder;
+import com.blazebit.persistence.LeafOngoingSetOperationCriteriaBuilder;
+import com.blazebit.persistence.LeafOngoingSetOperationSubqueryBuilder;
 import com.blazebit.persistence.LimitBuilder;
+import com.blazebit.persistence.MiddleOngoingSetOperationCTECriteriaBuilder;
+import com.blazebit.persistence.MiddleOngoingSetOperationCriteriaBuilder;
+import com.blazebit.persistence.MiddleOngoingSetOperationSubqueryBuilder;
 import com.blazebit.persistence.MultipleSubqueryInitiator;
 import com.blazebit.persistence.ObjectBuilder;
 import com.blazebit.persistence.OngoingSetOperationBuilder;
+import com.blazebit.persistence.OngoingSetOperationCTECriteriaBuilder;
+import com.blazebit.persistence.OngoingSetOperationCriteriaBuilder;
+import com.blazebit.persistence.OngoingSetOperationSubqueryBuilder;
 import com.blazebit.persistence.OrderByBuilder;
 import com.blazebit.persistence.ParameterHolder;
 import com.blazebit.persistence.Queryable;
@@ -37,7 +50,9 @@ import com.blazebit.persistence.SelectCTECriteriaBuilder;
 import com.blazebit.persistence.SelectRecursiveCTECriteriaBuilder;
 import com.blazebit.persistence.SetOperationBuilder;
 import com.blazebit.persistence.StartOngoingSetOperationBuilder;
+import com.blazebit.persistence.StartOngoingSetOperationCTECriteriaBuilder;
 import com.blazebit.persistence.StartOngoingSetOperationCriteriaBuilder;
+import com.blazebit.persistence.StartOngoingSetOperationSubqueryBuilder;
 import com.blazebit.persistence.SubqueryBuilder;
 import com.blazebit.persistence.SubqueryInitiator;
 import com.blazebit.persistence.WhereBuilder;
@@ -119,248 +134,560 @@ public class BlazeCriteriaBuilderRenderer<T> {
     public Queryable<T, ?> render(Expression<?> expression) {
         this.criteriaBuilder = (CriteriaBuilder) criteriaBuilderFactory.create(entityManager, Object.class);
         renderCTEs(expression);
-        Object output = serializeSubQuery(this.criteriaBuilder, expression);
-        renderConstants((ParameterHolder<?>) output);
-        return (Queryable<T, ?>) output;
+        Operation<?> setOperation = getSetOperation(expression);
+        if (setOperation == null) {
+            CriteriaBuilder<T> output = renderCriteriaQuery(getQueryMetadata(expression), criteriaBuilder);
+            renderConstants(output);
+            return output;
+        }
+
+        FinalSetOperationCriteriaBuilder<T> output = new CriteriaSetRenderer().render(setOperation, null).endSet();
+        if (expression instanceof SubQueryExpression<?>) {
+            // Limit / offset on full query is set outside of the renderer, based on whether we're rendering a full count query or not
+            renderOrderBy(((SubQueryExpression<?>) expression).getMetadata(), output);
+        }
+        renderConstants(output);
+        return output;
     }
 
-    private Object serializeSubQuery(Object criteriaBuilder, Expression<?> expression) {
-        Object result = expression.accept(new Visitor<Object, Object>() {
-
-            @Override
-            public Object visit(Constant<?> constant, Object criteriaBuilder) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Object visit(FactoryExpression<?> factoryExpression, Object criteriaBuilder) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Object visit(Operation<?> setOperation, Object criteriaBuilder) {
-                Expression<?> lhs = setOperation.getArg(0);
-                SubQueryExpression<?> lhsSubquery = lhs.accept(GetSubQueryVisitor.INSTANCE, null);
-                SetOperationFlag setOperationFlag = lhsSubquery != null ? getSetOperationFlag(lhsSubquery.getMetadata()) : null;
-                boolean lhsNestedSet = setOperationFlag != null && LEFT_NESTED_SET_OPERATIONS.contains(setOperation.getOperator());
-
-                if (lhsNestedSet) {
-                    if (criteriaBuilder instanceof StartOngoingSetOperationBuilder) {
-                        StartOngoingSetOperationBuilder<?, ?, ?> ob = (StartOngoingSetOperationBuilder<?, ?, ?>) criteriaBuilder;
-                        criteriaBuilder = ob.startSet();
-                    } else if (criteriaBuilder instanceof SubqueryInitiator) {
-                        SubqueryInitiator<?> subqueryInitiator = (SubqueryInitiator<?>) criteriaBuilder;
-                        criteriaBuilder = subqueryInitiator.startSet();
-                    } else {
-                        StartOngoingSetOperationCriteriaBuilder<Object, LeafOngoingFinalSetOperationCriteriaBuilder<Object>> startOngoingSetOperationCriteriaBuilder =
-                                criteriaBuilderFactory.startSet(entityManager, Object.class);
-                        // Copy CTE's that were already rendered.
-                        startOngoingSetOperationCriteriaBuilder.withCtesFrom(BlazeCriteriaBuilderRenderer.this.criteriaBuilder);
-                        criteriaBuilder = startOngoingSetOperationCriteriaBuilder;
-                    }
-
-                    criteriaBuilder = setOperationFlag.getFlag().accept(this, criteriaBuilder);
-
-                    if (criteriaBuilder instanceof OngoingSetOperationBuilder) {
-                        criteriaBuilder = ((OngoingSetOperationBuilder<?, ?, ?>) criteriaBuilder).endSetWith();
-                        renderOrderBy(lhsSubquery.getMetadata(), (OrderByBuilder<?>) criteriaBuilder);
-                        renderModifiers(lhsSubquery.getMetadata().getModifiers(), (LimitBuilder<?>) criteriaBuilder);
-                        criteriaBuilder = ((BaseOngoingFinalSetOperationBuilder) criteriaBuilder).endSet();
-                    } else {
-                        throw new UnsupportedOperationException();
-                    }
-                } else {
-                    criteriaBuilder = lhs.accept(this, criteriaBuilder);
-                }
-
-                Expression<?> rhs = setOperation.getArg(1);
-                SubQueryExpression<?> rhsSubquery = rhs.accept(GetSubQueryVisitor.INSTANCE, null);
-                setOperationFlag = rhsSubquery != null ? getSetOperationFlag(rhsSubquery.getMetadata()) : null;
-                boolean isNestedSet = setOperationFlag != null;
-                SetOperationBuilder<?,?> setOperationBuilder = (SetOperationBuilder<?,?>) criteriaBuilder;
-
-                switch ((JPQLNextOps) setOperation.getOperator()) {
-                    //CHECKSTYLE:OFF: FallThrough
-                    case SET_UNION:
-                    case LEFT_NESTED_SET_UNION:
-                        criteriaBuilder = isNestedSet ?
-                                setOperationBuilder.startUnion() : setOperationBuilder.union();
-                        break;
-                    case SET_UNION_ALL:
-                    case LEFT_NESTED_SET_UNION_ALL:
-                        criteriaBuilder = isNestedSet ?
-                                setOperationBuilder.startUnionAll() : setOperationBuilder.unionAll();
-                        break;
-                    case SET_EXCEPT:
-                    case LEFT_NESTED_SET_EXCEPT:
-                        criteriaBuilder = isNestedSet ?
-                                setOperationBuilder.startExcept() : setOperationBuilder.except();
-                        break;
-                    case SET_EXCEPT_ALL:
-                    case LEFT_NESTED_SET_EXCEPT_ALL:
-                        criteriaBuilder = isNestedSet ?
-                                setOperationBuilder.startExceptAll() : setOperationBuilder.exceptAll();
-                        break;
-                    case SET_INTERSECT:
-                    case LEFT_NESTED_SET_INTERSECT:
-                        criteriaBuilder = isNestedSet ?
-                                setOperationBuilder.startIntersect() : setOperationBuilder.intersect();
-                        break;
-                    case SET_INTERSECT_ALL:
-                    case LEFT_NESTED_SET_INTERSECT_ALL:
-                        criteriaBuilder = isNestedSet ?
-                                setOperationBuilder.startIntersectAll() : setOperationBuilder.intersectAll();
-                        break;
-                    default:
-                        throw new UnsupportedOperationException("No support for set operation " + setOperation.getOperator());
-                    //CHECKSTYLE:ON: FallThrough
-                }
-
-                if (isNestedSet) {
-                    criteriaBuilder = setOperationFlag.getFlag().accept(this, criteriaBuilder);
-
-                    if (criteriaBuilder instanceof OngoingSetOperationBuilder) {
-                        criteriaBuilder = ((OngoingSetOperationBuilder<?, ?, ?>) criteriaBuilder).endSetWith();
-                        renderOrderBy(rhsSubquery.getMetadata(), (OrderByBuilder<?>) criteriaBuilder);
-                        renderModifiers(rhsSubquery.getMetadata().getModifiers(), (LimitBuilder<?>) criteriaBuilder);
-                        criteriaBuilder = ((BaseOngoingFinalSetOperationBuilder) criteriaBuilder).endSet();
-                    } else {
-                        throw new UnsupportedOperationException();
-                    }
-                } else {
-                    criteriaBuilder = rhs.accept(this, criteriaBuilder);
-                }
-
-                return criteriaBuilder;
-            }
-
-            @Override
-            public Object visit(ParamExpression<?> paramExpression, Object criteriaBuilder) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Object visit(Path<?> path, Object criteriaBuilder) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Object visit(SubQueryExpression<?> subQuery, Object criteriaBuilder) {
-                QueryMetadata subQueryMetadata = subQuery.getMetadata();
-
-                SetOperationFlag setOperationFlag = getSetOperationFlag(subQueryMetadata);
-                if (setOperationFlag != null) {
-                    return setOperationFlag.getFlag().accept(this, criteriaBuilder);
-                }
-
-                criteriaBuilder = renderJoins(subQueryMetadata, (FromBaseBuilder) criteriaBuilder);
-                criteriaBuilder = renderNamedWindows(subQueryMetadata, (WindowContainerBuilder) criteriaBuilder);
-                renderDistinct(subQueryMetadata, (DistinctBuilder<?>) criteriaBuilder);
-                renderWhere(subQueryMetadata, (WhereBuilder<?>) criteriaBuilder);
-                renderGroupBy(subQueryMetadata, (GroupByBuilder<?>) criteriaBuilder);
-                renderHaving(subQueryMetadata, (HavingBuilder<?>) criteriaBuilder);
-
-                Expression<?> select = subQueryMetadata.getProjection();
-                if (select instanceof FactoryExpression<?> && criteriaBuilder instanceof FullQueryBuilder<?, ?>) {
-                    FactoryExpression<T> factoryExpression = (FactoryExpression<T>) select;
-                    FullQueryBuilder<?, ?> fullQueryBuilder = (FullQueryBuilder<?, ?>) criteriaBuilder;
-                    criteriaBuilder = fullQueryBuilder.selectNew(new FactoryExpressionObjectBuilder(factoryExpression));
-
-                } else {
-                    List<? extends Expression<?>> projection = expandProjection(subQueryMetadata.getProjection());
-
-                    if (criteriaBuilder instanceof SelectBaseCTECriteriaBuilder) {
-                        SelectBaseCTECriteriaBuilder<?> selectBaseCriteriaBuilder = (SelectBaseCTECriteriaBuilder<?>) criteriaBuilder;
-
-                        boolean bindEntity = projection.size() == 1 && subQueryMetadata.getJoins().get(0).getTarget().accept(new JoinTargetAliasPathResolver(), null).equals(projection.get(0));
-
-                        if (bindEntity) {
-                            EntityMetamodel metamodel = criteriaBuilderFactory.getService(EntityMetamodel.class);
-                            Path<?> pathExpression = (Path<?>) projection.get(0);
-
-                            ExtendedManagedType<?> managedType = metamodel.getManagedType(ExtendedManagedType.class, pathExpression.getType());
-                            Map<String, ? extends ExtendedAttribute<?, ?>> ownedSingularAttributes = managedType.getOwnedSingularAttributes();
-                            Collection<String> embeddedPropertyPaths = JpaUtils.getEmbeddedPropertyPaths(ownedSingularAttributes, null, false, false);
-                            Set<ExtendedAttribute<?, ?>> boundAttributes = new LinkedHashSet<>();
-
-                            OUTER: for (String embeddedPropertyPath : embeddedPropertyPaths) {
-                                ExtendedAttribute<?, ?> extendedAttribute = ownedSingularAttributes.get(embeddedPropertyPath);
-                                for (ExtendedAttribute<?, ?> columnEquivalentAttribute : extendedAttribute.getColumnEquivalentAttributes()) {
-                                    if (boundAttributes.contains(columnEquivalentAttribute)) {
-                                        continue OUTER;
-                                    }
-                                }
-                                boundAttributes.add(extendedAttribute);
-                                
-                                final SelectBuilder<?> bindBuilder = selectBaseCriteriaBuilder.bind(embeddedPropertyPath);
-                                BeanPath<?> beanPath = new BeanPath<>(Object.class, pathExpression, embeddedPropertyPath);
-                                setExpressionSubqueries(beanPath, null,  bindBuilder, SelectBuilderExpressionSetter.INSTANCE);
-                            }
-                        } else {
-                            for (int i = 0; i < projection.size(); i++) {
-                                Expression<?> projExpression = projection.get(i);
-
-                                BindResolverContext bindResolverContext = new BindResolverContext();
-                                projExpression = projExpression.accept(BindResolver.INSTANCE, bindResolverContext);
-                                Path<?> cteAttribute = bindResolverContext.getCteAttribute();
-                                String alias = bindResolverContext.getAliasString();
-
-                                if (cteAttribute == null && cteAliases != null) {
-                                    cteAttribute = cteAliases.get(i);
-                                }
-
-                                if (cteAttribute != null) {
-                                    Path<?> cteEntityPath = cteAttribute.getRoot();
-                                    String relativeCteAttributePath = relativePathString(cteEntityPath, cteAttribute);
-                                    final SelectBuilder<?> bindBuilder = selectBaseCriteriaBuilder.bind(relativeCteAttributePath);
-                                    setExpressionSubqueries(projExpression, alias,  bindBuilder, SelectBuilderExpressionSetter.INSTANCE);
-                                } else {
-                                    throw new UnsupportedOperationException("Select statement should be bound to any CTE attribute");
-                                }
-                            }
-                        }
-                    } else {
-                        for (Expression<?> selection : projection) {
-                            renderSingleSelect(selection, (SelectBuilder<?>) criteriaBuilder);
-                        }
-                    }
-                }
-
-                renderOrderBy(subQueryMetadata, (OrderByBuilder<?>) criteriaBuilder);
-                renderParameters(subQueryMetadata, (ParameterHolder<?>) criteriaBuilder);
-
-                // Limit / offset on full query is set outside of the renderer, based on whether we're rendering a full count query or not
-                if (!(criteriaBuilder instanceof Queryable)) {
-                    renderModifiers(subQueryMetadata.getModifiers(), (LimitBuilder<?>) criteriaBuilder);
-                }
-
-                return criteriaBuilder;
-            }
-
-            @Override
-            public Object visit(TemplateExpression<?> templateExpression, Object criteriaBuilder) {
-                throw new UnsupportedOperationException();
-            }
-        }, criteriaBuilder);
-
-        if (result instanceof BaseOngoingSetOperationBuilder) {
-            result = ((BaseOngoingSetOperationBuilder<?, ?, ?>) result).endSet();
+    private <X> X renderCTE(Expression<?> expression, FullSelectCTECriteriaBuilder<X> builder) {
+        Operation<?> setOperation = getSetOperation(expression);
+        if (setOperation == null) {
+            return renderCTEQuery(getQueryMetadata(expression), builder).end();
         }
 
-        if ((result instanceof FinalSetOperationCriteriaBuilder ||
-            result instanceof FinalSetOperationCTECriteriaBuilder ||
-            result instanceof FinalSetOperationSubqueryBuilder) &&
-            expression instanceof SubQueryExpression<?>) {
+        FinalSetOperationCTECriteriaBuilder<X> result = new CTESetRenderer<X>(builder).render(setOperation, null).endSet();
+        renderOrderByAndModifiers(expression, result);
+        return result.end();
+    }
+
+    private <X> X renderSubquery(Expression<?> expression, SubqueryInitiator<X> initiator) {
+        Operation<?> setOperation = getSetOperation(expression);
+        if (setOperation == null) {
+            return renderSubqueryInitiator(getQueryMetadata(expression), initiator).end();
+        }
+
+        FinalSetOperationSubqueryBuilder<X> result = new SubquerySetRenderer<X>(initiator).render(setOperation, null).endSet();
+        renderOrderByAndModifiers(expression, result);
+        return result.end();
+    }
+
+    private void renderOrderByAndModifiers(Expression<?> expression, BaseFinalSetOperationBuilder<?, ?> builder) {
+        if (expression instanceof SubQueryExpression<?>) {
             QueryMetadata metadata = ((SubQueryExpression<?>) expression).getMetadata();
-            renderOrderBy(metadata, (OrderByBuilder<?>) result);
+            renderOrderBy(metadata, builder);
+            renderModifiers(metadata.getModifiers(), builder);
+        }
+    }
 
-            // Limit / offset on full query is set outside of the renderer, based on whether we're rendering a full count query or not
-            if (!(criteriaBuilder instanceof Queryable)) {
-                renderModifiers(metadata.getModifiers(), (LimitBuilder<?>) result);
+    /**
+     * Resolves a query with a set operation flag to the expression of that flag, which is a set operation or its only operand.
+     *
+     * @param expression The expression to render
+     * @return The query or set operation to render
+     */
+    private static Expression<?> resolveSetOperationFlag(Expression<?> expression) {
+        SubQueryExpression<?> subQuery = expression.accept(GetSubQueryVisitor.INSTANCE, null);
+        SetOperationFlag setOperationFlag = subQuery != null ? getSetOperationFlag(subQuery.getMetadata()) : null;
+        return setOperationFlag != null ? resolveSetOperationFlag(setOperationFlag.getFlag()) : expression;
+    }
+
+    private static Operation<?> getSetOperation(Expression<?> expression) {
+        return resolveSetOperationFlag(expression).accept(GetOperationVisitor.INSTANCE, null);
+    }
+
+    private static QueryMetadata getQueryMetadata(Expression<?> expression) {
+        SubQueryExpression<?> subQuery = resolveSetOperationFlag(expression).accept(GetSubQueryVisitor.INSTANCE, null);
+        if (subQuery == null) {
+            throw new UnsupportedOperationException();
+        }
+        return subQuery.getMetadata();
+    }
+
+    private CriteriaBuilder<T> renderCriteriaQuery(QueryMetadata metadata, CriteriaBuilder<T> builder) {
+        builder = renderUntilSelect(metadata, builder, builder, null, builder);
+        Expression<?> select = metadata.getProjection();
+        if (select instanceof FactoryExpression<?>) {
+            FactoryExpression<T> factoryExpression = (FactoryExpression<T>) select;
+            builder = builder.selectNew(new FactoryExpressionObjectBuilder(factoryExpression));
+        } else {
+            renderSelects(metadata, builder);
+        }
+        renderOrderBy(metadata, builder);
+        renderParameters(metadata, builder);
+        // Limit / offset on full query is set outside of the renderer, based on whether we're rendering a full count query or not
+        return builder;
+    }
+
+    private <X extends BaseCriteriaBuilder<?, X>> X renderCriteriaOperand(QueryMetadata metadata, X builder) {
+        builder = renderUntilSelect(metadata, builder, builder, null, null);
+        renderSelects(metadata, builder);
+        return renderAfterSelect(metadata, builder);
+    }
+
+    private <X extends BaseSubqueryBuilder<X>> X renderSubqueryOperand(QueryMetadata metadata, final X builder) {
+        X result = renderUntilSelect(metadata, builder, builder, new CorrelationRenderer<X>() {
+            @Override
+            public X from(String correlationPath, String alias) {
+                return builder.from(correlationPath, alias);
+            }
+        }, null);
+        renderSelects(metadata, result);
+        return renderAfterSelect(metadata, result);
+    }
+
+    private <X> SubqueryBuilder<X> renderSubqueryInitiator(QueryMetadata metadata, final SubqueryInitiator<X> initiator) {
+        SubqueryBuilder<X> result = renderUntilSelect(metadata, initiator, null, new CorrelationRenderer<SubqueryBuilder<X>>() {
+            @Override
+            public SubqueryBuilder<X> from(String correlationPath, String alias) {
+                return initiator.from(correlationPath, alias);
+            }
+        }, null);
+        renderSelects(metadata, result);
+        return renderAfterSelect(metadata, result);
+    }
+
+    private <X extends SelectBaseCTECriteriaBuilder<X>> X renderCTEQuery(QueryMetadata metadata, X builder) {
+        builder = renderUntilSelect(metadata, builder, builder, null, null);
+        renderBindings(metadata, builder);
+        return renderAfterSelect(metadata, builder);
+    }
+
+    /**
+     * Renders the clauses before the select clause.
+     *
+     * @param metadata The query to render
+     * @param fromBuilder The builder to add the query roots to
+     * @param queryBuilder The from builder if that is a query builder already, otherwise null
+     * @param correlationRenderer The renderer for correlated query roots, or null if the builder doesn't support these
+     * @param fetchBuilder The query builder if it supports fetch joins, otherwise null
+     * @param <X> The query builder type
+     * @return The query builder
+     */
+    private <X extends FromBuilder<X> & WindowContainerBuilder<X> & DistinctBuilder<X> & WhereBuilder<X> & GroupByBuilder<X>> X renderUntilSelect(
+            QueryMetadata metadata, FromBaseBuilder<X> fromBuilder, X queryBuilder, CorrelationRenderer<X> correlationRenderer, FullQueryBuilder<?, ?> fetchBuilder) {
+        X builder = renderJoins(metadata, fromBuilder, queryBuilder, correlationRenderer, fetchBuilder);
+        builder = renderNamedWindows(metadata, builder);
+        renderDistinct(metadata, builder);
+        renderWhere(metadata, builder);
+        renderGroupBy(metadata, builder);
+        renderHaving(metadata, builder);
+        return builder;
+    }
+
+    private void renderSelects(QueryMetadata metadata, SelectBuilder<?> selectBuilder) {
+        for (Expression<?> selection : expandProjection(metadata.getProjection())) {
+            renderSingleSelect(selection, selectBuilder);
+        }
+    }
+
+    private void renderBindings(QueryMetadata subQueryMetadata, SelectBaseCTECriteriaBuilder<?> selectBaseCriteriaBuilder) {
+        List<? extends Expression<?>> projection = expandProjection(subQueryMetadata.getProjection());
+
+        boolean bindEntity = projection.size() == 1 && subQueryMetadata.getJoins().get(0).getTarget().accept(new JoinTargetAliasPathResolver(), null).equals(projection.get(0));
+
+        if (bindEntity) {
+            EntityMetamodel metamodel = criteriaBuilderFactory.getService(EntityMetamodel.class);
+            Path<?> pathExpression = (Path<?>) projection.get(0);
+
+            ExtendedManagedType<?> managedType = metamodel.getManagedType(ExtendedManagedType.class, pathExpression.getType());
+            Map<String, ? extends ExtendedAttribute<?, ?>> ownedSingularAttributes = managedType.getOwnedSingularAttributes();
+            Collection<String> embeddedPropertyPaths = JpaUtils.getEmbeddedPropertyPaths(ownedSingularAttributes, null, false, false);
+            Set<ExtendedAttribute<?, ?>> boundAttributes = new LinkedHashSet<>();
+
+            OUTER: for (String embeddedPropertyPath : embeddedPropertyPaths) {
+                ExtendedAttribute<?, ?> extendedAttribute = ownedSingularAttributes.get(embeddedPropertyPath);
+                for (ExtendedAttribute<?, ?> columnEquivalentAttribute : extendedAttribute.getColumnEquivalentAttributes()) {
+                    if (boundAttributes.contains(columnEquivalentAttribute)) {
+                        continue OUTER;
+                    }
+                }
+                boundAttributes.add(extendedAttribute);
+
+                final SelectBuilder<?> bindBuilder = selectBaseCriteriaBuilder.bind(embeddedPropertyPath);
+                BeanPath<?> beanPath = new BeanPath<>(Object.class, pathExpression, embeddedPropertyPath);
+                setExpressionSubqueries(beanPath, null,  bindBuilder, SelectBuilderExpressionSetter.INSTANCE);
+            }
+        } else {
+            for (int i = 0; i < projection.size(); i++) {
+                Expression<?> projExpression = projection.get(i);
+
+                BindResolverContext bindResolverContext = new BindResolverContext();
+                projExpression = projExpression.accept(BindResolver.INSTANCE, bindResolverContext);
+                Path<?> cteAttribute = bindResolverContext.getCteAttribute();
+                String alias = bindResolverContext.getAliasString();
+
+                if (cteAttribute == null && cteAliases != null) {
+                    cteAttribute = cteAliases.get(i);
+                }
+
+                if (cteAttribute != null) {
+                    Path<?> cteEntityPath = cteAttribute.getRoot();
+                    String relativeCteAttributePath = relativePathString(cteEntityPath, cteAttribute);
+                    final SelectBuilder<?> bindBuilder = selectBaseCriteriaBuilder.bind(relativeCteAttributePath);
+                    setExpressionSubqueries(projExpression, alias,  bindBuilder, SelectBuilderExpressionSetter.INSTANCE);
+                } else {
+                    throw new UnsupportedOperationException("Select statement should be bound to any CTE attribute");
+                }
+            }
+        }
+    }
+
+    private <X extends OrderByBuilder<X> & ParameterHolder<X> & LimitBuilder<X>> X renderAfterSelect(QueryMetadata metadata, X builder) {
+        renderOrderBy(metadata, builder);
+        renderParameters(metadata, builder);
+        renderModifiers(metadata.getModifiers(), builder);
+        return builder;
+    }
+
+    /**
+     * Adds a correlated query root, which only subqueries support.
+     *
+     * @param <X> The query builder type
+     */
+    private interface CorrelationRenderer<X> {
+
+        /**
+         * Adds a correlated query root.
+         *
+         * @param correlationPath the correlation path
+         * @param alias the alias for the query root
+         * @return the query builder
+         */
+        X from(String correlationPath, String alias);
+
+    }
+
+    /**
+     * Renders the set operations of one nesting level.
+     *
+     * @param <O> The builder type for the operands after the first one
+     * @param <R> The builder result type of ending the set
+     * @param <S> The builder type for the first operand of a nested set
+     * @param <E> The builder type after an operand
+     */
+    private abstract class SetRenderer<O extends E, R, S extends StartOngoingSetOperationBuilder<?, ?, ?>, E extends BaseOngoingSetOperationBuilder<O, R, S>> {
+
+        abstract SetOperationBuilder<O, S> renderFirst(QueryMetadata metadata);
+
+        abstract O renderNext(QueryMetadata metadata, O builder);
+
+        abstract S startSet();
+
+        abstract NestedSetRenderer<?, ? extends E, ?, ?> nestedSetRenderer(S builder);
+
+        /**
+         * Renders the operands of the set operation.
+         *
+         * @param setOperation The set operation
+         * @param builder The builder for the first of these operands, or null if that is the first operand of the set
+         * @return The builder after the last of these operands
+         */
+        E render(Operation<?> setOperation, O builder) {
+            Expression<?> lhs = setOperation.getArg(0);
+            SubQueryExpression<?> lhsSubquery = lhs.accept(GetSubQueryVisitor.INSTANCE, null);
+            SetOperationFlag setOperationFlag = lhsSubquery != null ? getSetOperationFlag(lhsSubquery.getMetadata()) : null;
+            boolean lhsNestedSet = setOperationFlag != null && LEFT_NESTED_SET_OPERATIONS.contains(setOperation.getOperator());
+            SetOperationBuilder<O, S> setOperationBuilder;
+
+            if (lhsNestedSet) {
+                if (builder != null) {
+                    throw new UnsupportedOperationException("A nested set is only supported as first or as right operand of a set operation");
+                }
+                setOperationBuilder = renderNested(lhsSubquery, startSet());
+            } else if (builder != null) {
+                setOperationBuilder = renderOperand(lhs, builder);
+            } else {
+                Operation<?> lhsSetOperation = getSetOperation(lhs);
+                if (lhsSetOperation != null) {
+                    setOperationBuilder = render(lhsSetOperation, null);
+                } else {
+                    setOperationBuilder = renderFirst(getQueryMetadata(lhs));
+                }
+            }
+
+            Expression<?> rhs = setOperation.getArg(1);
+            SubQueryExpression<?> rhsSubquery = rhs.accept(GetSubQueryVisitor.INSTANCE, null);
+            setOperationFlag = rhsSubquery != null ? getSetOperationFlag(rhsSubquery.getMetadata()) : null;
+            boolean isNestedSet = setOperationFlag != null;
+
+            switch ((JPQLNextOps) setOperation.getOperator()) {
+                //CHECKSTYLE:OFF: FallThrough
+                case SET_UNION:
+                case LEFT_NESTED_SET_UNION:
+                    return isNestedSet ?
+                            renderNested(rhsSubquery, setOperationBuilder.startUnion()) : renderOperand(rhs, setOperationBuilder.union());
+                case SET_UNION_ALL:
+                case LEFT_NESTED_SET_UNION_ALL:
+                    return isNestedSet ?
+                            renderNested(rhsSubquery, setOperationBuilder.startUnionAll()) : renderOperand(rhs, setOperationBuilder.unionAll());
+                case SET_EXCEPT:
+                case LEFT_NESTED_SET_EXCEPT:
+                    return isNestedSet ?
+                            renderNested(rhsSubquery, setOperationBuilder.startExcept()) : renderOperand(rhs, setOperationBuilder.except());
+                case SET_EXCEPT_ALL:
+                case LEFT_NESTED_SET_EXCEPT_ALL:
+                    return isNestedSet ?
+                            renderNested(rhsSubquery, setOperationBuilder.startExceptAll()) : renderOperand(rhs, setOperationBuilder.exceptAll());
+                case SET_INTERSECT:
+                case LEFT_NESTED_SET_INTERSECT:
+                    return isNestedSet ?
+                            renderNested(rhsSubquery, setOperationBuilder.startIntersect()) : renderOperand(rhs, setOperationBuilder.intersect());
+                case SET_INTERSECT_ALL:
+                case LEFT_NESTED_SET_INTERSECT_ALL:
+                    return isNestedSet ?
+                            renderNested(rhsSubquery, setOperationBuilder.startIntersectAll()) : renderOperand(rhs, setOperationBuilder.intersectAll());
+                default:
+                    throw new UnsupportedOperationException("No support for set operation " + setOperation.getOperator());
+                //CHECKSTYLE:ON: FallThrough
             }
         }
 
-        return result;
+        private E renderNested(SubQueryExpression<?> subQuery, S builder) {
+            return nestedSetRenderer(builder).renderAndEnd(subQuery);
+        }
+
+        private E renderOperand(Expression<?> operand, O builder) {
+            Operation<?> setOperation = getSetOperation(operand);
+            if (setOperation != null) {
+                return render(setOperation, builder);
+            }
+            return renderNext(getQueryMetadata(operand), builder);
+        }
+    }
+
+    /**
+     * Renders the set operations of a nested set.
+     *
+     * @param <O> The builder type for the operands after the first one
+     * @param <R> The builder result type of ending the set
+     * @param <S> The builder type for the first operand of a nested set
+     * @param <E> The builder type after an operand
+     */
+    private abstract class NestedSetRenderer<O extends E, R, S extends StartOngoingSetOperationBuilder<?, ?, ?>, E extends OngoingSetOperationBuilder<O, R, S>> extends SetRenderer<O, R, S, E> {
+
+        @Override
+        abstract E renderFirst(QueryMetadata metadata);
+
+        /**
+         * Renders the set of the query, which may consist of a single operand, and ends it with the order by and limit of that query.
+         *
+         * @param subQuery The query with the set operation flag
+         * @return The builder result of ending the set
+         */
+        R renderAndEnd(SubQueryExpression<?> subQuery) {
+            Operation<?> setOperation = getSetOperation(subQuery);
+            E builder = setOperation != null ? render(setOperation, null) : renderFirst(getQueryMetadata(subQuery));
+            BaseOngoingFinalSetOperationBuilder<R, ?> result = builder.endSetWith();
+            renderOrderBy(subQuery.getMetadata(), result);
+            renderModifiers(subQuery.getMetadata().getModifiers(), result);
+            return result.endSet();
+        }
+    }
+
+    /**
+     * Renders the outermost set operations of the query.
+     */
+    private class CriteriaSetRenderer extends SetRenderer<LeafOngoingSetOperationCriteriaBuilder<T>, FinalSetOperationCriteriaBuilder<T>, StartOngoingSetOperationCriteriaBuilder<T, LeafOngoingFinalSetOperationCriteriaBuilder<T>>,
+            BaseOngoingSetOperationBuilder<LeafOngoingSetOperationCriteriaBuilder<T>, FinalSetOperationCriteriaBuilder<T>, StartOngoingSetOperationCriteriaBuilder<T, LeafOngoingFinalSetOperationCriteriaBuilder<T>>>> {
+
+        @Override
+        CriteriaBuilder<T> renderFirst(QueryMetadata metadata) {
+            return renderCriteriaQuery(metadata, criteriaBuilder);
+        }
+
+        @Override
+        LeafOngoingSetOperationCriteriaBuilder<T> renderNext(QueryMetadata metadata, LeafOngoingSetOperationCriteriaBuilder<T> builder) {
+            return renderCriteriaOperand(metadata, builder);
+        }
+
+        @Override
+        StartOngoingSetOperationCriteriaBuilder<T, LeafOngoingFinalSetOperationCriteriaBuilder<T>> startSet() {
+            StartOngoingSetOperationCriteriaBuilder<T, LeafOngoingFinalSetOperationCriteriaBuilder<T>> startOngoingSetOperationCriteriaBuilder =
+                    criteriaBuilderFactory.startSet(entityManager, criteriaBuilder.getResultType());
+            // Copy CTE's that were already rendered.
+            startOngoingSetOperationCriteriaBuilder.withCtesFrom(criteriaBuilder);
+            return startOngoingSetOperationCriteriaBuilder;
+        }
+
+        @Override
+        NestedCriteriaSetRenderer<LeafOngoingFinalSetOperationCriteriaBuilder<T>> nestedSetRenderer(StartOngoingSetOperationCriteriaBuilder<T, LeafOngoingFinalSetOperationCriteriaBuilder<T>> builder) {
+            return new NestedCriteriaSetRenderer<LeafOngoingFinalSetOperationCriteriaBuilder<T>>(builder);
+        }
+    }
+
+    /**
+     * Renders the set operations of a nested set of the query.
+     *
+     * @param <Y> The builder result type of ending the set
+     */
+    private class NestedCriteriaSetRenderer<Y> extends NestedSetRenderer<OngoingSetOperationCriteriaBuilder<T, Y>, Y, StartOngoingSetOperationCriteriaBuilder<T, MiddleOngoingSetOperationCriteriaBuilder<T, Y>>, MiddleOngoingSetOperationCriteriaBuilder<T, Y>> {
+
+        private final StartOngoingSetOperationCriteriaBuilder<T, Y> first;
+
+        NestedCriteriaSetRenderer(StartOngoingSetOperationCriteriaBuilder<T, Y> first) {
+            this.first = first;
+        }
+
+        @Override
+        StartOngoingSetOperationCriteriaBuilder<T, Y> renderFirst(QueryMetadata metadata) {
+            return renderCriteriaOperand(metadata, first);
+        }
+
+        @Override
+        OngoingSetOperationCriteriaBuilder<T, Y> renderNext(QueryMetadata metadata, OngoingSetOperationCriteriaBuilder<T, Y> builder) {
+            return renderCriteriaOperand(metadata, builder);
+        }
+
+        @Override
+        StartOngoingSetOperationCriteriaBuilder<T, MiddleOngoingSetOperationCriteriaBuilder<T, Y>> startSet() {
+            return first.startSet();
+        }
+
+        @Override
+        NestedCriteriaSetRenderer<MiddleOngoingSetOperationCriteriaBuilder<T, Y>> nestedSetRenderer(StartOngoingSetOperationCriteriaBuilder<T, MiddleOngoingSetOperationCriteriaBuilder<T, Y>> builder) {
+            return new NestedCriteriaSetRenderer<MiddleOngoingSetOperationCriteriaBuilder<T, Y>>(builder);
+        }
+    }
+
+    /**
+     * Renders the outermost set operations of a CTE or of a subquery in the FROM clause.
+     *
+     * @param <X> The builder result type of ending the CTE
+     */
+    private class CTESetRenderer<X> extends SetRenderer<LeafOngoingSetOperationCTECriteriaBuilder<X>, FinalSetOperationCTECriteriaBuilder<X>, StartOngoingSetOperationCTECriteriaBuilder<X, LeafOngoingFinalSetOperationCTECriteriaBuilder<X>>,
+            BaseOngoingSetOperationBuilder<LeafOngoingSetOperationCTECriteriaBuilder<X>, FinalSetOperationCTECriteriaBuilder<X>, StartOngoingSetOperationCTECriteriaBuilder<X, LeafOngoingFinalSetOperationCTECriteriaBuilder<X>>>> {
+
+        private final FullSelectCTECriteriaBuilder<X> first;
+
+        CTESetRenderer(FullSelectCTECriteriaBuilder<X> first) {
+            this.first = first;
+        }
+
+        @Override
+        FullSelectCTECriteriaBuilder<X> renderFirst(QueryMetadata metadata) {
+            return renderCTEQuery(metadata, first);
+        }
+
+        @Override
+        LeafOngoingSetOperationCTECriteriaBuilder<X> renderNext(QueryMetadata metadata, LeafOngoingSetOperationCTECriteriaBuilder<X> builder) {
+            return renderCTEQuery(metadata, builder);
+        }
+
+        @Override
+        StartOngoingSetOperationCTECriteriaBuilder<X, LeafOngoingFinalSetOperationCTECriteriaBuilder<X>> startSet() {
+            throw new UnsupportedOperationException("A CTE or a subquery in the FROM clause can not start with a nested set");
+        }
+
+        @Override
+        NestedCTESetRenderer<X, LeafOngoingFinalSetOperationCTECriteriaBuilder<X>> nestedSetRenderer(StartOngoingSetOperationCTECriteriaBuilder<X, LeafOngoingFinalSetOperationCTECriteriaBuilder<X>> builder) {
+            return new NestedCTESetRenderer<X, LeafOngoingFinalSetOperationCTECriteriaBuilder<X>>(builder);
+        }
+    }
+
+    /**
+     * Renders the set operations of a nested set of a CTE or of a subquery in the FROM clause.
+     *
+     * @param <X> The builder result type of ending the CTE
+     * @param <Y> The builder result type of ending the set
+     */
+    private class NestedCTESetRenderer<X, Y> extends NestedSetRenderer<OngoingSetOperationCTECriteriaBuilder<X, Y>, Y, StartOngoingSetOperationCTECriteriaBuilder<X, MiddleOngoingSetOperationCTECriteriaBuilder<X, Y>>, MiddleOngoingSetOperationCTECriteriaBuilder<X, Y>> {
+
+        private final StartOngoingSetOperationCTECriteriaBuilder<X, Y> first;
+
+        NestedCTESetRenderer(StartOngoingSetOperationCTECriteriaBuilder<X, Y> first) {
+            this.first = first;
+        }
+
+        @Override
+        StartOngoingSetOperationCTECriteriaBuilder<X, Y> renderFirst(QueryMetadata metadata) {
+            return renderCTEQuery(metadata, first);
+        }
+
+        @Override
+        OngoingSetOperationCTECriteriaBuilder<X, Y> renderNext(QueryMetadata metadata, OngoingSetOperationCTECriteriaBuilder<X, Y> builder) {
+            return renderCTEQuery(metadata, builder);
+        }
+
+        @Override
+        StartOngoingSetOperationCTECriteriaBuilder<X, MiddleOngoingSetOperationCTECriteriaBuilder<X, Y>> startSet() {
+            return first.startSet();
+        }
+
+        @Override
+        NestedCTESetRenderer<X, MiddleOngoingSetOperationCTECriteriaBuilder<X, Y>> nestedSetRenderer(StartOngoingSetOperationCTECriteriaBuilder<X, MiddleOngoingSetOperationCTECriteriaBuilder<X, Y>> builder) {
+            return new NestedCTESetRenderer<X, MiddleOngoingSetOperationCTECriteriaBuilder<X, Y>>(builder);
+        }
+    }
+
+    /**
+     * Renders the outermost set operations of a subquery.
+     *
+     * @param <X> The builder result type of ending the subquery
+     */
+    private class SubquerySetRenderer<X> extends SetRenderer<LeafOngoingSetOperationSubqueryBuilder<X>, FinalSetOperationSubqueryBuilder<X>, StartOngoingSetOperationSubqueryBuilder<X, LeafOngoingFinalSetOperationSubqueryBuilder<X>>,
+            BaseOngoingSetOperationBuilder<LeafOngoingSetOperationSubqueryBuilder<X>, FinalSetOperationSubqueryBuilder<X>, StartOngoingSetOperationSubqueryBuilder<X, LeafOngoingFinalSetOperationSubqueryBuilder<X>>>> {
+
+        private final SubqueryInitiator<X> first;
+
+        SubquerySetRenderer(SubqueryInitiator<X> first) {
+            this.first = first;
+        }
+
+        @Override
+        SubqueryBuilder<X> renderFirst(QueryMetadata metadata) {
+            return renderSubqueryInitiator(metadata, first);
+        }
+
+        @Override
+        LeafOngoingSetOperationSubqueryBuilder<X> renderNext(QueryMetadata metadata, LeafOngoingSetOperationSubqueryBuilder<X> builder) {
+            return renderSubqueryOperand(metadata, builder);
+        }
+
+        @Override
+        StartOngoingSetOperationSubqueryBuilder<X, LeafOngoingFinalSetOperationSubqueryBuilder<X>> startSet() {
+            return first.startSet();
+        }
+
+        @Override
+        NestedSubquerySetRenderer<X, LeafOngoingFinalSetOperationSubqueryBuilder<X>> nestedSetRenderer(StartOngoingSetOperationSubqueryBuilder<X, LeafOngoingFinalSetOperationSubqueryBuilder<X>> builder) {
+            return new NestedSubquerySetRenderer<X, LeafOngoingFinalSetOperationSubqueryBuilder<X>>(builder);
+        }
+    }
+
+    /**
+     * Renders the set operations of a nested set of a subquery.
+     *
+     * @param <X> The builder result type of ending the subquery
+     * @param <Y> The builder result type of ending the set
+     */
+    private class NestedSubquerySetRenderer<X, Y> extends NestedSetRenderer<OngoingSetOperationSubqueryBuilder<X, Y>, Y, StartOngoingSetOperationSubqueryBuilder<X, MiddleOngoingSetOperationSubqueryBuilder<X, Y>>, MiddleOngoingSetOperationSubqueryBuilder<X, Y>> {
+
+        private final StartOngoingSetOperationSubqueryBuilder<X, Y> first;
+
+        NestedSubquerySetRenderer(StartOngoingSetOperationSubqueryBuilder<X, Y> first) {
+            this.first = first;
+        }
+
+        @Override
+        StartOngoingSetOperationSubqueryBuilder<X, Y> renderFirst(QueryMetadata metadata) {
+            return renderSubqueryOperand(metadata, first);
+        }
+
+        @Override
+        OngoingSetOperationSubqueryBuilder<X, Y> renderNext(QueryMetadata metadata, OngoingSetOperationSubqueryBuilder<X, Y> builder) {
+            return renderSubqueryOperand(metadata, builder);
+        }
+
+        @Override
+        StartOngoingSetOperationSubqueryBuilder<X, MiddleOngoingSetOperationSubqueryBuilder<X, Y>> startSet() {
+            return first.startSet();
+        }
+
+        @Override
+        NestedSubquerySetRenderer<X, MiddleOngoingSetOperationSubqueryBuilder<X, Y>> nestedSetRenderer(StartOngoingSetOperationSubqueryBuilder<X, MiddleOngoingSetOperationSubqueryBuilder<X, Y>> builder) {
+            return new NestedSubquerySetRenderer<X, MiddleOngoingSetOperationSubqueryBuilder<X, Y>>(builder);
+        }
     }
 
     private Object renderCTEs(Expression<?> expression) {
@@ -388,7 +715,7 @@ public class BlazeCriteriaBuilderRenderer<T> {
         return windowContainerBuilder;
     }
 
-    private <X extends WindowContainerBuilder<X>> X renderWindowFlag(QueryFlag queryFlag, WindowContainerBuilder<X> windowContainerBuilder) {
+    private <X extends WindowContainerBuilder<X>> X renderWindowFlag(QueryFlag queryFlag, X windowContainerBuilder) {
         return queryFlag.getFlag().accept(new WindowContainerBuilderDefaultVisitorImpl<X>(windowContainerBuilder), null);
     }
 
@@ -445,7 +772,7 @@ public class BlazeCriteriaBuilderRenderer<T> {
         }
     }
 
-    private <X extends FromBuilder<X>> X renderJoins(QueryMetadata metadata, FromBaseBuilder<X> fromBuilder) {
+    private <X extends FromBuilder<X>> X renderJoins(QueryMetadata metadata, FromBaseBuilder<X> fromBuilder, X queryBuilder, CorrelationRenderer<X> correlationRenderer, FullQueryBuilder<?, ?> fetchBuilder) {
         X criteriaBuilder = null;
         String rootAlias = null;
 
@@ -464,23 +791,7 @@ public class BlazeCriteriaBuilderRenderer<T> {
             }
 
             if (target instanceof ValuesExpression<?>) {
-                ValuesExpression<?> valuesExpression = (ValuesExpression<?>) target;
-                Class type = valuesExpression.getRoot().getType();
-                String name = valuesExpression.getAlias().getMetadata().getName();
-                Collection<?> elements = valuesExpression.getElements();
-
-                if (! valuesExpression.getMetadata().isRoot()) {
-                    String attribute = relativePathString(valuesExpression.getRoot(), valuesExpression);
-                    if ( valuesExpression.isIdentifiable() ) {
-                        criteriaBuilder = (X) fromBuilder.fromIdentifiableValues(type, attribute, name, elements);
-                    } else {
-                        criteriaBuilder = (X) fromBuilder.fromValues(type, attribute, name, elements);
-                    }
-                } else if ( valuesExpression.isIdentifiable() ) {
-                    criteriaBuilder = (X) fromBuilder.fromIdentifiableValues(type, name, elements);
-                } else {
-                    criteriaBuilder = (X) fromBuilder.fromValues(type, name, elements);
-                }
+                criteriaBuilder = renderValues((ValuesExpression<?>) target, fromBuilder);
             } else if (target instanceof Path<?>) {
                 Path<?> entityPath = (Path<?>) target;
                 boolean entityJoin = entityPath.getMetadata().isRoot();
@@ -493,8 +804,8 @@ public class BlazeCriteriaBuilderRenderer<T> {
 
                 switch (joinExpression.getType()) {
                     case DEFAULT:
-                        if (fromBuilder instanceof FromBuilder) {
-                            criteriaBuilder = (X) fromBuilder;
+                        if (queryBuilder != null) {
+                            criteriaBuilder = queryBuilder;
                             From from = criteriaBuilder.getFrom(alias);
 
                             // TODO find a clean way to detect FROM clauses that are already set by fromEntitySubquery...
@@ -510,10 +821,8 @@ public class BlazeCriteriaBuilderRenderer<T> {
                         if (entityJoin) {
                             criteriaBuilder = fromBuilder.from(entityPath.getType(), alias);
                         } else {
-                            if (fromBuilder instanceof BaseSubqueryBuilder) {
-                                criteriaBuilder = (X) ((BaseSubqueryBuilder<?>) fromBuilder).from(renderedExpression, alias);
-                            } else if (fromBuilder instanceof SubqueryInitiator<?>) {
-                                criteriaBuilder = (X) ((SubqueryInitiator<?>) fromBuilder).from(renderedExpression, alias);
+                            if (correlationRenderer != null) {
+                                criteriaBuilder = correlationRenderer.from(renderedExpression, alias);
                             } else {
                                 throw new IllegalArgumentException(renderedExpression + "  join not supported here");
                             }
@@ -542,10 +851,13 @@ public class BlazeCriteriaBuilderRenderer<T> {
                             boolean defaultJoin = alias == null || joinExpression.hasFlag(AbstractBlazeJPAQuery.DEFAULT);
 
                             if (fetch) {
+                                if (fetchBuilder == null) {
+                                    throw new IllegalArgumentException(renderedExpression + " fetch join not supported here");
+                                }
                                 if (defaultJoin) {
-                                    ((FullQueryBuilder<?, ?>) criteriaBuilder).joinDefault(renderedExpression, alias, joinType, fetch);
+                                    fetchBuilder.joinDefault(renderedExpression, alias, joinType, fetch);
                                 } else {
-                                    ((FullQueryBuilder<?, ?>) criteriaBuilder).join(renderedExpression, alias, joinType, fetch);
+                                    fetchBuilder.join(renderedExpression, alias, joinType, fetch);
                                 }
                             } else {
                                 if (defaultJoin) {
@@ -569,10 +881,7 @@ public class BlazeCriteriaBuilderRenderer<T> {
                 switch (joinExpression.getType()) {
                     case DEFAULT: {
                         FullSelectCTECriteriaBuilder<X> xFullSelectCTECriteriaBuilder = fromBuilder.fromSubquery(target.getType(), alias);
-                        Object o = serializeSubQuery(xFullSelectCTECriteriaBuilder, target);
-                        criteriaBuilder = o instanceof FinalSetOperationCTECriteriaBuilder ?
-                                ((FinalSetOperationCTECriteriaBuilder<X>) o).end() :
-                                ((FullSelectCTECriteriaBuilder<X>) o).end();
+                        criteriaBuilder = renderCTE(target, xFullSelectCTECriteriaBuilder);
                         rootAlias = alias;
                         break;
                     }
@@ -611,11 +920,8 @@ public class BlazeCriteriaBuilderRenderer<T> {
                                 joinOnBuilderFullSelectCTECriteriaBuilder = criteriaBuilder.joinOnSubquery(rootAlias, target.getType(), alias, joinType);
                             }
 
-                            Object o = serializeSubQuery(joinOnBuilderFullSelectCTECriteriaBuilder, target);
-                            final JoinOnBuilder<X> joinOnBuilder = o instanceof FinalSetOperationCTECriteriaBuilder ?
-                                    ((FinalSetOperationCTECriteriaBuilder<JoinOnBuilder<X>>) o).end() :
-                                    ((FullSelectCTECriteriaBuilder<JoinOnBuilder<X>>) o).end();
-                            criteriaBuilder = (X) setExpressionSubqueries(joinExpression.getCondition(), null, joinOnBuilder, JoinOnBuilderExpressionSetter.INSTANCE);
+                            final JoinOnBuilder<X> joinOnBuilder = renderCTE(target, joinOnBuilderFullSelectCTECriteriaBuilder);
+                            criteriaBuilder = setExpressionSubqueries(joinExpression.getCondition(), null, joinOnBuilder, new JoinOnBuilderExpressionSetter<X>());
                         } else {
                             if (isLateral) {
                                 FullSelectCTECriteriaBuilder<X> xFullSelectCTECriteriaBuilder;
@@ -630,10 +936,7 @@ public class BlazeCriteriaBuilderRenderer<T> {
                                     xFullSelectCTECriteriaBuilder = criteriaBuilder.joinLateralSubquery(renderExpression(fromPath), alias, subqueryAlias, joinType);
                                 }
 
-                                Object o = serializeSubQuery(xFullSelectCTECriteriaBuilder, target);
-                                criteriaBuilder = o instanceof FinalSetOperationCTECriteriaBuilder ?
-                                        ((FinalSetOperationCTECriteriaBuilder<X>) o).end() :
-                                        ((FullSelectCTECriteriaBuilder<X>) o).end();
+                                criteriaBuilder = renderCTE(target, xFullSelectCTECriteriaBuilder);
 
                             } else {
                                 throw new IllegalStateException("No on-clause for subquery entity join!");
@@ -648,6 +951,26 @@ public class BlazeCriteriaBuilderRenderer<T> {
         }
 
         return criteriaBuilder;
+    }
+
+    private <X extends FromBaseBuilder<X>, V> X renderValues(ValuesExpression<V> valuesExpression, FromBaseBuilder<X> fromBuilder) {
+        // Path.getRoot() returns a wildcard path, which loses the type of the elements
+        Class<V> type = (Class<V>) valuesExpression.getRoot().getType();
+        String name = valuesExpression.getAlias().getMetadata().getName();
+        Collection<V> elements = valuesExpression.getElements();
+
+        if (! valuesExpression.getMetadata().isRoot()) {
+            String attribute = relativePathString(valuesExpression.getRoot(), valuesExpression);
+            if ( valuesExpression.isIdentifiable() ) {
+                return fromBuilder.fromIdentifiableValues(type, attribute, name, elements);
+            } else {
+                return fromBuilder.fromValues(type, attribute, name, elements);
+            }
+        } else if ( valuesExpression.isIdentifiable() ) {
+            return fromBuilder.fromIdentifiableValues(type, name, elements);
+        } else {
+            return fromBuilder.fromValues(type, name, elements);
+        }
     }
 
     private List<? extends Expression<?>> expandProjection(Expression<?> expr) {
@@ -875,16 +1198,9 @@ public class BlazeCriteriaBuilderRenderer<T> {
         } else {
             MultipleSubqueryInitiator<? extends X> subqueryInitiator = expressionSetter.setExpressionSubqueries(builder, expressionString, alias);
             for (Map.Entry<Expression<?>, String> entry : subQueryToLabel.entrySet()) {
-                SubqueryInitiator<?> initiator = subqueryInitiator.with(entry.getValue());
+                SubqueryInitiator<? extends MultipleSubqueryInitiator<?>> initiator = subqueryInitiator.with(entry.getValue());
                 pushSubqueryInitiator(initiator);
-                Object o = serializeSubQuery(initiator, entry.getKey());
-
-                if (o instanceof SubqueryBuilder) {
-                    o = ((SubqueryBuilder<?>) o).end();
-                } else if (o instanceof FinalSetOperationSubqueryBuilder) {
-                    o = ((FinalSetOperationSubqueryBuilder<?>) o).end();
-                }
-
+                MultipleSubqueryInitiator<?> o = renderSubquery(entry.getKey(), initiator);
                 assert subqueryInitiator == o : "Expected SubqueryInitiator to return original MultipleSubqueryInitiator";
                 popSubqueryInitiator();
             }
@@ -1134,23 +1450,13 @@ public class BlazeCriteriaBuilderRenderer<T> {
                             }
 
                             SubQueryExpression<?> subQuery = (SubQueryExpression<?>) unionOperation.getArg(0);
-                            SelectRecursiveCTECriteriaBuilder<?> baseCriteriaBuilder =
-                                    (SelectRecursiveCTECriteriaBuilder<?>)
-                                            serializeSubQuery(criteriaBuilder.withRecursive(cteType), subQuery);
-                            SelectCTECriteriaBuilder<?> recursiveCriteriaBuilder = unionOperation.getOperator() == SET_UNION ?
+                            SelectRecursiveCTECriteriaBuilder<CriteriaBuilder<T>> baseCriteriaBuilder = renderCTEQuery(getQueryMetadata(subQuery), criteriaBuilder.withRecursive(cteType));
+                            SelectCTECriteriaBuilder<CriteriaBuilder<T>> recursiveCriteriaBuilder = unionOperation.getOperator() == SET_UNION ?
                                     baseCriteriaBuilder.union() : baseCriteriaBuilder.unionAll();
                             subQuery = (SubQueryExpression<?>) unionOperation.getArg(1);
-                            ((SelectCTECriteriaBuilder<?>) serializeSubQuery(recursiveCriteriaBuilder, subQuery)).end();
+                            renderCTEQuery(getQueryMetadata(subQuery), recursiveCriteriaBuilder).end();
                         } else {
-                            FullSelectCTECriteriaBuilder<?> cteBuilder = criteriaBuilder.with(cteType);
-
-                            Object result = serializeSubQuery(cteBuilder, subQueryExpression);
-
-                            if (result instanceof FinalSetOperationCTECriteriaBuilder) {
-                                ((FinalSetOperationCTECriteriaBuilder<?>) result).end();
-                            } else if (result instanceof FullSelectCTECriteriaBuilder) {
-                                ((FullSelectCTECriteriaBuilder<?>) result).end();
-                            }
+                            renderCTE(subQueryExpression, criteriaBuilder.with(cteType));
                         }
                         return;
                     case WITH_RECURSIVE_COLUMNS:
@@ -1210,13 +1516,13 @@ public class BlazeCriteriaBuilderRenderer<T> {
 
         private boolean between;
         private boolean frameStartMode;
-        private final WindowContainerBuilder<X> windowContainerBuilder;
+        private final X windowContainerBuilder;
         private WindowBuilder<X> window;
         private WindowFrameBuilder<X> rows;
         private WindowFrameBetweenBuilder<X> windowFrameBetweenBuilder;
         private WindowFrameExclusionBuilder<X> windowFrameExclusionBuilder;
 
-        public WindowContainerBuilderDefaultVisitorImpl(WindowContainerBuilder<X> windowContainerBuilder) {
+        public WindowContainerBuilderDefaultVisitorImpl(X windowContainerBuilder) {
             this.windowContainerBuilder = windowContainerBuilder;
             between = false;
             frameStartMode = true;
@@ -1388,7 +1694,7 @@ public class BlazeCriteriaBuilderRenderer<T> {
                         break;
                 }
             }
-            return (X) windowContainerBuilder;
+            return windowContainerBuilder;
         }
     }
 
