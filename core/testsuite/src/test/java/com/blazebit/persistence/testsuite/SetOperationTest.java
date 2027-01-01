@@ -7,6 +7,7 @@ package com.blazebit.persistence.testsuite;
 
 import static org.junit.Assert.assertEquals;
 
+import java.util.Collections;
 import java.util.List;
 
 import javax.persistence.EntityManager;
@@ -32,8 +33,13 @@ import com.blazebit.persistence.testsuite.base.jpa.category.NoEclipselink;
 import com.blazebit.persistence.testsuite.base.jpa.category.NoFirebird;
 import com.blazebit.persistence.testsuite.base.jpa.category.NoH2;
 import com.blazebit.persistence.testsuite.base.jpa.category.NoHibernate42;
+import com.blazebit.persistence.testsuite.base.jpa.category.NoHibernate60;
+import com.blazebit.persistence.testsuite.base.jpa.category.NoMSSQL;
 import com.blazebit.persistence.testsuite.base.jpa.category.NoMySQL;
+import com.blazebit.persistence.testsuite.base.jpa.category.NoMySQLOld;
 import com.blazebit.persistence.testsuite.base.jpa.category.NoOpenJPA;
+import com.blazebit.persistence.testsuite.base.jpa.category.NoOracle;
+import com.blazebit.persistence.testsuite.base.jpa.category.NoPostgreSQL;
 
 /**
  * Firebird like MySQL do not support intersect and except operators.
@@ -873,7 +879,160 @@ public class SetOperationTest extends AbstractCoreTest {
         assertEquals("D1", resultList.get(0).getName());
     }
 
+    // SQL Server requires ORDER BY for OFFSET/FETCH. The excluded Oracle cases are unverified.
+    @Test
+    @Category({ NoMySQLOld.class, NoFirebird.class, NoMSSQL.class, NoOracle.class,
+            NoHibernate60.class, NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testFirstOperandLimitUnionAll() {
+        FinalSetOperationCriteriaBuilder<String> cb = cbf.create(em, String.class)
+                    .from(Document.class, "a")
+                    .select("a.name")
+                    .where("a.name").notEq("D3")
+                    .setMaxResults(1)
+                .unionAll()
+                    .from(Document.class, "b")
+                    .select("b.name")
+                    .where("b.name").eq("D3")
+                .endSet()
+                .orderByAsc("name");
+        assertEquals("(SELECT a.name FROM Document a WHERE a.name <> :param_0 LIMIT 1\n"
+                + "UNION ALL\nSELECT b.name FROM Document b WHERE b.name = :param_1)\n"
+                + "ORDER BY name ASC", cb.getQueryString());
+        List<String> result = cb.getResultList();
+        assertEquals(2, result.size());
+        assertEquals("D3", result.get(1));
+    }
+
+    // PostgreSQL also leaves the limited first operand unwrapped here.
+    @Test
+    @Category({ NoMySQLOld.class, NoFirebird.class, NoMSSQL.class, NoOracle.class, NoPostgreSQL.class,
+            NoHibernate60.class, NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testFirstOperandLimitInCte() {
+        CriteriaBuilder<Long> cb = cbf.create(em, Long.class)
+                .with(IdHolderCTE.class, false)
+                        .from(Document.class, "a")
+                        .bind("id").select("a.id")
+                        .setMaxResults(1)
+                    .unionAll()
+                        .from(Document.class, "b")
+                        .bind("id").select("b.id")
+                    .endSet()
+                .end()
+                .from(IdHolderCTE.class, "x")
+                .select("COUNT(x.id)");
+        assertEquals("WITH IdHolderCTE(id) AS(\n"
+                + "SELECT a.id FROM Document a LIMIT 1\n"
+                + "UNION ALL\nSELECT b.id FROM Document b\n"
+                + ")\nSELECT COUNT(x.id) FROM IdHolderCTE x", cb.getQueryString());
+        assertEquals(Long.valueOf(4L), cb.getSingleResult());
+    }
+
     /* Subquery set operations */
+
+    @Test
+    @Category({ NoMySQLOld.class, NoFirebird.class, NoMSSQL.class, NoOracle.class,
+            NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testFirstOperandOrderBy() {
+        CriteriaBuilder<String> cb = cbf.create(em, String.class)
+                .from(Document.class, "d")
+                .select("d.name")
+                .where("d.name").in()
+                        .from(Document.class, "a")
+                        .select("a.name")
+                        .orderByAsc("a.name")
+                    .intersect()
+                        .from(Document.class, "b")
+                        .select("b.name")
+                        .where("b.name").eq("D2")
+                    .endSet()
+                .end();
+        assertEquals("SELECT d.name FROM Document d WHERE d.name IN ("
+                + "SELECT a.name FROM Document a ORDER BY a.name ASC\n"
+                + "INTERSECT\nSELECT b.name FROM Document b WHERE b.name = :param_0)", cb.getQueryString());
+        assertEquals(Collections.singletonList("D2"), cb.getResultList());
+    }
+
+    // Hibernate 6 and 7 parse the set operation as HQL, which requires ORDER BY before LIMIT.
+    @Test
+    @Category({ NoMySQLOld.class, NoFirebird.class, NoMSSQL.class, NoHibernate60.class,
+            NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testFirstOperandLimit() {
+        CriteriaBuilder<String> cb = cbf.create(em, String.class)
+                .from(Document.class, "d")
+                .select("d.name")
+                .where("d.name").in()
+                        .from(Document.class, "a")
+                        .select("a.name")
+                        .setMaxResults(1)
+                    .intersect()
+                        .from(Document.class, "b")
+                        .select("b.name")
+                    .endSet()
+                .end();
+        assertEquals("SELECT d.name FROM Document d WHERE d.name IN ("
+                + "SELECT a.name FROM Document a LIMIT 1\n"
+                + "INTERSECT\nSELECT b.name FROM Document b)", cb.getQueryString());
+        assertEquals(1, cb.getResultList().size());
+    }
+
+    @Test
+    @Category({ NoMySQLOld.class, NoFirebird.class, NoMSSQL.class, NoOracle.class,
+            NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testFirstOperandOffset() {
+        CriteriaBuilder<String> cb = cbf.create(em, String.class)
+                .from(Document.class, "d")
+                .select("d.name")
+                .where("d.name").in()
+                        .from(Document.class, "a")
+                        .select("a.name")
+                        .orderByAsc("a.name")
+                        .setFirstResult(1)
+                        .setMaxResults(1)
+                    .except()
+                        .from(Document.class, "b")
+                        .select("b.name")
+                        .where("b.name").eq("D1")
+                    .endSet()
+                .end();
+        assertEquals("SELECT d.name FROM Document d WHERE d.name IN ("
+                + "SELECT a.name FROM Document a ORDER BY a.name ASC LIMIT 1 OFFSET 1\n"
+                + "EXCEPT\nSELECT b.name FROM Document b WHERE b.name = :param_0)", cb.getQueryString());
+        assertEquals(Collections.singletonList("D2"), cb.getResultList());
+    }
+
+    @Test
+    @Category({ NoMySQLOld.class, NoFirebird.class, NoMSSQL.class,
+            NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
+    public void testFirstOperandLimitedGroup() {
+        CriteriaBuilder<String> cb = cbf.create(em, String.class)
+                .from(Document.class, "d")
+                .select("d.name")
+                .where("d.name").in()
+                    .startSet()
+                            .from(Document.class, "a")
+                            .select("a.name")
+                            .where("a.name").eq("D1")
+                        .union()
+                            .from(Document.class, "b")
+                            .select("b.name")
+                            .where("b.name").eq("D2")
+                        .endSetWith()
+                            .orderByDesc("name")
+                            .setMaxResults(1)
+                        .endSet()
+                    .except()
+                        .from(Document.class, "c")
+                        .select("c.name")
+                        .where("c.name").eq("D3")
+                    .endSet()
+                .end();
+        assertEquals("SELECT d.name FROM Document d WHERE d.name IN ("
+                + "((SELECT a.name FROM Document a WHERE a.name = :param_0\n"
+                + "UNION\nSELECT b.name FROM Document b WHERE b.name = :param_1)\n"
+                + "ORDER BY name DESC LIMIT 1)\n"
+                + "EXCEPT\nSELECT c.name FROM Document c WHERE c.name = :param_2)", cb.getQueryString());
+        assertEquals(Collections.singletonList("D2"), cb.getResultList());
+    }
 
     @Test
     @Category({ NoMySQL.class, NoFirebird.class, NoDatanucleus.class, NoEclipselink.class, NoOpenJPA.class })
