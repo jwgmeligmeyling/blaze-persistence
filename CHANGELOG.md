@@ -13,6 +13,7 @@ Changes that happened in releases
 * Fix keyset predicate binding to the last branch only when the WHERE clause is a top-level disjunction, which made keyset pagination return wrong rows from the second page on
 * Use the `HttpInputMessage` bearing `HttpMessageNotReadableException` constructor in `EntityViewAwareMappingJackson2HttpMessageConverter` so that unreadable entity view request bodies do not fail with `NoSuchMethodError` on Spring Framework 7
 * Fix `PagedList.getTotalSize()` returning the bounded count offset instead of the documented `-1` on an empty page when the count query is disabled
+* Fix set operations on H2, MySQL 8 and DB2 failing with a syntax error when the first operand has an `ORDER BY` or `LIMIT` clause
 
 ### Backwards-incompatible changes
 

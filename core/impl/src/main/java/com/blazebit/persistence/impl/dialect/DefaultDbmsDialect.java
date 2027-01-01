@@ -351,11 +351,14 @@ public class DefaultDbmsDialect implements DbmsDialect {
                 sqlSb.append(operand, select.length(), operand.length());
             } else {
                 // Need a wrapper for operands that have an order by clause
-                boolean addWrapper = SqlUtils.indexOfOrderBy(operand) != -1;
+                boolean needsWrapper = wasFirst && operands.size() > 1 && needsWrapperForFirstSetOperand(operand);
+                // A subquery keeps its parentheses instead, because it could be correlated
+                boolean keepParentheses = needsWrapper && isSubquery && operand.charAt(0) == '(';
+                boolean addWrapper = SqlUtils.indexOfOrderBy(operand) != -1 || needsWrapper && !keepParentheses;
                 if (addWrapper) {
                     sqlSb.append("select * from (");
                 }
-                if ((addWrapper || wasFirst) && operand.charAt(0) == '(') {
+                if ((addWrapper || wasFirst && !keepParentheses) && operand.charAt(0) == '(') {
                     sqlSb.append(operand, 1, operand.length() - 1);
                 } else {
                     sqlSb.append(operand);
@@ -371,6 +374,15 @@ public class DefaultDbmsDialect implements DbmsDialect {
         }
 
         return aliases;
+    }
+
+    boolean needsWrapperForFirstSetOperand(String operand) {
+        return false;
+    }
+
+    static boolean hasOrderByOrLimit(String operand) {
+        int start = operand.charAt(0) == '(' ? 1 : 0;
+        return SqlUtils.indexOfOrderBy(operand, start) != -1 || SqlUtils.indexOfLimit(operand, start) != -1 || SqlUtils.indexOfFetchFirst(operand, start) != -1;
     }
 
     private void closeFromClause(StringBuilder sqlSb) {

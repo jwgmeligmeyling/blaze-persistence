@@ -291,4 +291,9 @@ public class DB2DbmsDialect extends DefaultDbmsDialect {
         return endIndex;
     }
 
+    @Override
+    boolean needsWrapperForFirstSetOperand(String operand) {
+        // DB2 doesn't accept a set operator directly after the ORDER BY or LIMIT clause of the first operand
+        return hasOrderByOrLimit(operand);
+    }
 }

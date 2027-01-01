@@ -96,4 +96,10 @@ public class MySQL8DbmsDialect extends MySQLDbmsDialect {
 
         return null;
     }
+
+    @Override
+    boolean needsWrapperForFirstSetOperand(String operand) {
+        // MySQL 8 doesn't accept a set operator directly after the ORDER BY or LIMIT clause of the first operand
+        return hasOrderByOrLimit(operand);
+    }
 }

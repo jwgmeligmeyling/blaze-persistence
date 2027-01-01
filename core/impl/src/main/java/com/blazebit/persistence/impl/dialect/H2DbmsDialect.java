@@ -142,4 +142,10 @@ public class H2DbmsDialect extends DefaultDbmsDialect {
     public boolean supportsArbitraryLengthMultiset() {
         return true;
     }
+
+    @Override
+    boolean needsWrapperForFirstSetOperand(String operand) {
+        // H2 doesn't accept a set operator directly after the ORDER BY or LIMIT clause of the first operand
+        return hasOrderByOrLimit(operand);
+    }
 }
