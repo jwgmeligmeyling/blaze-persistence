@@ -147,6 +147,10 @@ public abstract class AbstractFullQueryBuilder<T, X extends FullQueryBuilder<T, 
         MainQuery mainQuery = cbf.createMainQuery(getEntityManager());
         mainQuery.copyConfiguration(this.mainQuery.getQueryConfiguration());
         CriteriaBuilderImpl<Y> newBuilder = new CriteriaBuilderImpl<Y>(mainQuery, true, resultClass, null);
+        if (newBuilder.joinManager.getRoots().size() > 0) {
+            // The roots are copied from this builder, so we have to revert the implicit root of an entity result class
+            newBuilder.joinManager.removeRoot();
+        }
         newBuilder.fromClassExplicitlySet = true;
 
         newBuilder.applyFrom(this, true, true, false, copyOrderBy, Collections.<ClauseType>emptySet(), Collections.<JoinNode>emptySet(), new IdentityHashMap<JoinManager, JoinManager>(), ExpressionCopyContext.EMPTY);
