@@ -51,7 +51,7 @@ public class JoinVisitor extends VisitorAdapter implements SelectInfoVisitor, Jo
 
     private final AssociationParameterTransformerFactory parameterTransformerFactory;
     private final EntityMetamodelImpl metamodel;
-    private final WindowManager windowManager;
+    private final WindowManager<?> windowManager;
     private final JoinVisitor parentVisitor;
     private final JoinManager joinManager;
     private final ParameterManager parameterManager;
@@ -338,6 +338,14 @@ public class JoinVisitor extends VisitorAdapter implements SelectInfoVisitor, Jo
             super.visit(expression);
             if (expression.getWindowDefinition() != null) {
                 expression.setResolvedWindowDefinition(windowManager.resolve(expression.getWindowDefinition()));
+                String windowName = expression.getWindowDefinition().getWindowName();
+                if (windowName != null) {
+                    // The filter of the named window is applied to this function, so it has to be visited like the filter of the function
+                    Predicate filterPredicate = windowManager.getWindows().get(windowName).getFilterPredicate();
+                    if (filterPredicate != null) {
+                        filterPredicate.accept(this);
+                    }
+                }
             }
         }
     }

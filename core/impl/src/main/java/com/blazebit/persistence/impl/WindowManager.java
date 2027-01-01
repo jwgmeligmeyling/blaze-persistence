@@ -14,6 +14,7 @@ import com.blazebit.persistence.parser.expression.WindowDefinition;
 import com.blazebit.persistence.parser.expression.WindowFrameExclusionType;
 import com.blazebit.persistence.parser.expression.WindowFramePositionType;
 import com.blazebit.persistence.parser.expression.modifier.ExpressionModifier;
+import com.blazebit.persistence.parser.predicate.CompoundPredicate;
 import com.blazebit.persistence.parser.predicate.Predicate;
 
 import java.util.ArrayList;
@@ -68,11 +69,22 @@ public class WindowManager<T> extends AbstractManager<ExpressionModifier> {
 
         WindowDefinition frameClause = windowDefinition.getFrameMode() == null ? baseWindowDefinition : windowDefinition;
 
+        Predicate filterPredicate = windowDefinition.getFilterPredicate();
+        Predicate baseFilterPredicate = baseWindowDefinition.getFilterPredicate();
+        if (filterPredicate == null) {
+            filterPredicate = baseFilterPredicate;
+        } else if (baseFilterPredicate != null) {
+            List<Predicate> conjuncts = new ArrayList<>();
+            addConjuncts(conjuncts, baseFilterPredicate);
+            addConjuncts(conjuncts, filterPredicate);
+            filterPredicate = new CompoundPredicate(CompoundPredicate.BooleanOperator.AND, conjuncts);
+        }
+
         return new WindowDefinition(
                 null,
                 partitionExpressions,
                 orderByExpressions,
-                windowDefinition.getFilterPredicate(),
+                filterPredicate,
                 frameClause.getFrameMode(),
                 frameClause.getFrameStartType(),
                 frameClause.getFrameStartExpression(),
@@ -80,6 +92,15 @@ public class WindowManager<T> extends AbstractManager<ExpressionModifier> {
                 frameClause.getFrameEndExpression(),
                 frameClause.getFrameExclusionType()
         );
+    }
+
+    private static void addConjuncts(List<Predicate> conjuncts, Predicate predicate) {
+        // Flatten nested conjunctions, because the query generator renders a conjunction with a single child without parentheses
+        if (predicate instanceof CompoundPredicate && !predicate.isNegated() && ((CompoundPredicate) predicate).getOperator() == CompoundPredicate.BooleanOperator.AND) {
+            conjuncts.addAll(((CompoundPredicate) predicate).getChildren());
+        } else {
+            conjuncts.add(predicate);
+        }
     }
 
     @Override

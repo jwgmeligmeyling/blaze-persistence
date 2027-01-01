@@ -270,7 +270,7 @@ public class WindowBuilderImpl<T> extends PredicateManager<WindowBuilderImpl<T>>
                 baseWindowName,
                 partitionExpressions,
                 orderByExpressions,
-                rootPredicate.getPredicate(),
+                hasPredicates() ? rootPredicate.getPredicate() : null,
                 frameMode,
                 frameStartType,
                 frameStartExpression,
