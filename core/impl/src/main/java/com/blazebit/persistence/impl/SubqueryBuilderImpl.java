@@ -54,6 +54,9 @@ public class SubqueryBuilderImpl<T> extends BaseSubqueryBuilderImpl<T, SubqueryB
 
     @Override
     public T end() {
+        if (finalSetOperationBuilder != null) {
+            throw new IllegalStateException("The original subquery builder should not be accessed anymore after connecting it with a set operation. Use the result of the set operation instead!");
+        }
         listener.onBuilderEnded(this);
         if (endResultAsJoinOnBuilder) {
             return (T) ((JoinOnBuilder<?>) result).end();
