@@ -14,6 +14,7 @@ Changes that happened in releases
 * Use the `HttpInputMessage` bearing `HttpMessageNotReadableException` constructor in `EntityViewAwareMappingJackson2HttpMessageConverter` so that unreadable entity view request bodies do not fail with `NoSuchMethodError` on Spring Framework 7
 * Fix `PagedList.getTotalSize()` returning the bounded count offset instead of the documented `-1` on an empty page when the count query is disabled
 * Fix set operations on H2, MySQL 8 and DB2 failing with a syntax error when the first operand has an `ORDER BY` or `LIMIT` clause
+* Fix the Querydsl integration not nesting a set operation created through `SetUtils` that is used as right operand of another set operation, unless it is a chain of the same associative operation, for which nesting makes no difference
 
 ### Backwards-incompatible changes
 

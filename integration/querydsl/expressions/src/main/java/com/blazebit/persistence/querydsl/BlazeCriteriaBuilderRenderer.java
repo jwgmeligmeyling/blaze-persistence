@@ -176,7 +176,13 @@ public class BlazeCriteriaBuilderRenderer<T> {
                 Expression<?> rhs = setOperation.getArg(1);
                 SubQueryExpression<?> rhsSubquery = rhs.accept(GetSubQueryVisitor.INSTANCE, null);
                 setOperationFlag = rhsSubquery != null ? getSetOperationFlag(rhsSubquery.getMetadata()) : null;
-                boolean isNestedSet = setOperationFlag != null;
+                // A set operation on the right hand side is nested, also when it isn't wrapped in a subquery
+                Expression<?> rhsNestedSet = setOperationFlag != null ? setOperationFlag.getFlag() : rhs.accept(GetOperationVisitor.INSTANCE, null);
+                if (setOperationFlag == null && rhsNestedSet != null && isChainOf((Operation<?>) rhsNestedSet, getAssociativeSetOperation(setOperation.getOperator()))) {
+                    // Nesting a chain of the same associative set operation doesn't change the result, and not every DBMS supports it
+                    rhsNestedSet = null;
+                }
+                boolean isNestedSet = rhsNestedSet != null;
                 SetOperationBuilder<?,?> setOperationBuilder = (SetOperationBuilder<?,?>) criteriaBuilder;
 
                 switch ((JPQLNextOps) setOperation.getOperator()) {
@@ -217,12 +223,14 @@ public class BlazeCriteriaBuilderRenderer<T> {
                 }
 
                 if (isNestedSet) {
-                    criteriaBuilder = setOperationFlag.getFlag().accept(this, criteriaBuilder);
+                    criteriaBuilder = rhsNestedSet.accept(this, criteriaBuilder);
 
                     if (criteriaBuilder instanceof OngoingSetOperationBuilder) {
                         criteriaBuilder = ((OngoingSetOperationBuilder<?, ?, ?>) criteriaBuilder).endSetWith();
-                        renderOrderBy(rhsSubquery.getMetadata(), (OrderByBuilder<?>) criteriaBuilder);
-                        renderModifiers(rhsSubquery.getMetadata().getModifiers(), (LimitBuilder<?>) criteriaBuilder);
+                        if (rhsSubquery != null) {
+                            renderOrderBy(rhsSubquery.getMetadata(), (OrderByBuilder<?>) criteriaBuilder);
+                            renderModifiers(rhsSubquery.getMetadata().getModifiers(), (LimitBuilder<?>) criteriaBuilder);
+                        }
                         criteriaBuilder = ((BaseOngoingFinalSetOperationBuilder) criteriaBuilder).endSet();
                     } else {
                         throw new UnsupportedOperationException();
@@ -1023,6 +1031,54 @@ public class BlazeCriteriaBuilderRenderer<T> {
         public List<T> buildList(List<T> list) {
             return list;
         }
+    }
+
+    /**
+     * Returns the set operation without left nesting if the operator is an associative set operation.
+     *
+     * @param operator The operator
+     * @return the set operation, or <code>null</code> if the operator isn't an associative set operation
+     */
+    private static JPQLNextOps getAssociativeSetOperation(Operator operator) {
+        if (operator instanceof JPQLNextOps) {
+            switch ((JPQLNextOps) operator) {
+                case SET_UNION:
+                case LEFT_NESTED_SET_UNION:
+                    return JPQLNextOps.SET_UNION;
+                case SET_UNION_ALL:
+                case LEFT_NESTED_SET_UNION_ALL:
+                    return JPQLNextOps.SET_UNION_ALL;
+                case SET_INTERSECT:
+                case LEFT_NESTED_SET_INTERSECT:
+                    return JPQLNextOps.SET_INTERSECT;
+                case SET_INTERSECT_ALL:
+                case LEFT_NESTED_SET_INTERSECT_ALL:
+                    return JPQLNextOps.SET_INTERSECT_ALL;
+                default:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns whether the set operation and the set operations on its left hand side, which are rendered without nesting,
+     * all use the given associative set operation.
+     *
+     * @param setOperation The set operation
+     * @param associativeSetOperation The associative set operation, or <code>null</code>
+     * @return whether the set operation is a chain of the given set operation
+     */
+    private static boolean isChainOf(Operation<?> setOperation, JPQLNextOps associativeSetOperation) {
+        while (associativeSetOperation != null && getAssociativeSetOperation(setOperation.getOperator()) == associativeSetOperation) {
+            Expression<?> lhs = setOperation.getArg(0);
+            setOperation = lhs.accept(GetOperationVisitor.INSTANCE, null);
+            if (setOperation == null) {
+                SubQueryExpression<?> lhsSubquery = lhs.accept(GetSubQueryVisitor.INSTANCE, null);
+                return lhsSubquery != null && getSetOperationFlag(lhsSubquery.getMetadata()) == null;
+            }
+        }
+        return false;
     }
 
     /**
